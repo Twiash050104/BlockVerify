@@ -1,0 +1,54 @@
+rules_version = '2';
+
+// BlockVerify Firebase Storage Security Rules
+//
+// Layout: shipments/{shipmentId}/{stage}/{evidenceId}.jpg
+// stage is one of: manufacturer | hub | customer
+//
+// Access mirrors firestore.rules: only participants on the shipment may
+// read its evidence images, and a user may only upload into the stage
+// folder matching their own role. Files are never overwritten or deleted
+// once uploaded (immutable evidence — see firestore.rules for why).
+//
+// Cross-service reads (firestore.get()) require the firebase-rules system
+// service agent and the firebasestorage service agent to hold
+// roles/datastore.viewer on this project — this was missing by default on
+// this project (same class of gap as the Cloud Build / Admin SDK IAM
+// issues hit earlier) and had to be granted explicitly.
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function shipmentDoc(shipmentId) {
+      return firestore.get(/databases/(default)/documents/shipments/$(shipmentId)).data;
+    }
+
+    function userRole() {
+      return firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.role;
+    }
+
+    function isShipmentParticipant(shipmentId) {
+      let s = shipmentDoc(shipmentId);
+      return isSignedIn() && (
+        request.auth.uid == s.manufacturerId ||
+        request.auth.uid == s.hubId ||
+        request.auth.uid == s.customerId
+      );
+    }
+
+    match /shipments/{shipmentId}/{stage}/{fileName} {
+      allow read: if isShipmentParticipant(shipmentId);
+
+      allow create: if isShipmentParticipant(shipmentId)
+        && stage == userRole()
+        && request.resource.contentType == 'image/jpeg'
+        && request.resource.size < 5 * 1024 * 1024;
+
+      allow update: if false;
+      allow delete: if false;
+    }
+  }
+}

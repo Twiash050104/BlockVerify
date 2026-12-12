@@ -1,0 +1,127 @@
+rules_version = '2';
+
+// BlockVerify Firestore Security Rules
+//
+// Design (see ARCHITECTURE.md section 5):
+// - users: readable by any signed-in user (names are shown across roles),
+//   writable only by the owning user, role is immutable after creation.
+// - shipments / events / issues / issue status history: read-only for
+//   clients, scoped to the shipment's participants. All writes to these
+//   collections happen exclusively through Cloud Functions using the Admin
+//   SDK, which bypasses these rules entirely (so the "allow write: false"
+//   below is defense-in-depth / documentation, not the only enforcement).
+// - evidence: create-only for the participant whose stage it belongs to
+//   (no update/delete — evidence must stay immutable once captured, since
+//   mutability there would defeat the whole point of hash-based tamper
+//   detection). Reads scoped to shipment participants.
+// - counters/shipmentCounter: incrementable only by a signed-in
+//   manufacturer, used to mint unique shipment IDs client-side before the
+//   shipment document itself is created via Cloud Function.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function userRole() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role;
+    }
+
+    function isShipmentParticipant(shipmentData) {
+      return isSignedIn() && (
+        request.auth.uid == shipmentData.manufacturerId ||
+        request.auth.uid == shipmentData.hubId ||
+        request.auth.uid == shipmentData.customerId
+      );
+    }
+
+    match /users/{uid} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && request.auth.uid == uid
+        && request.resource.data.role in ['manufacturer', 'hub', 'customer'];
+      allow update: if isSignedIn() && request.auth.uid == uid
+        && request.resource.data.role == resource.data.role;
+      allow delete: if false;
+    }
+
+    match /shipments/{shipmentId} {
+      allow read: if isShipmentParticipant(resource.data);
+      allow write: if false;
+
+      match /events/{eventId} {
+        allow read: if isShipmentParticipant(get(/databases/$(database)/documents/shipments/$(shipmentId)).data);
+        allow write: if false;
+      }
+
+      match /evidence/{evidenceId} {
+        allow read: if isShipmentParticipant(get(/databases/$(database)/documents/shipments/$(shipmentId)).data);
+        // Beyond participant/role/stage matching, also require the two
+        // fingerprint fields to actually look like what this app produces
+        // (64-hex SHA-256, 16-hex perceptual hash or absent) — cheap,
+        // purely additive validation that rejects obviously malformed or
+        // missing evidence outright, rather than accepting anything and
+        // relying entirely on server-side logic to notice later.
+        allow create: if isShipmentParticipant(get(/databases/$(database)/documents/shipments/$(shipmentId)).data)
+          && request.resource.data.capturedByUid == request.auth.uid
+          && request.resource.data.stage == userRole()
+          && request.resource.data.sha256Hash.matches('^[0-9a-f]{64}$')
+          && (!('perceptualHash' in request.resource.data)
+            || request.resource.data.perceptualHash == null
+            || request.resource.data.perceptualHash.matches('^[0-9a-f]{16}$'));
+        allow update: if false;
+        allow delete: if false;
+      }
+    }
+
+    match /issues/{issueId} {
+      // manufacturerId/hubId/customerId are denormalized onto the issue doc
+      // at creation time (copied from the parent shipment), so this needs
+      // no cross-collection get() — see models/issue_model.dart.
+      allow read: if isShipmentParticipant(resource.data);
+      allow write: if false;
+
+      match /statusHistory/{entryId} {
+        allow read: if isShipmentParticipant(get(/databases/$(database)/documents/issues/$(issueId)).data);
+        allow write: if false;
+      }
+    }
+
+    match /counters/shipmentCounter {
+      allow read: if isSignedIn() && userRole() == 'manufacturer';
+      allow write: if isSignedIn() && userRole() == 'manufacturer';
+    }
+
+    match /counters/issueCounter {
+      // Any authenticated role can report an issue, so any of them may
+      // mint the next ISS-#### id.
+      allow read, write: if isSignedIn();
+    }
+
+    // Products carry no blockchain involvement (pure e-commerce catalog
+    // data), so unlike shipments they're written directly by the client
+    // rather than through a Cloud Function — restricted to the owning
+    // manufacturer.
+    match /products/{productId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && userRole() == 'manufacturer'
+        && request.resource.data.manufacturerId == request.auth.uid;
+      allow update: if isSignedIn() && resource.data.manufacturerId == request.auth.uid
+        // manufacturerId/manufacturerName can never be changed after creation.
+        && request.resource.data.manufacturerId == resource.data.manufacturerId;
+      allow delete: if false;
+    }
+
+    // Orders trigger a blockchain shipment-creation transaction (via
+    // placeOrder), so — same pattern as shipments — they are Cloud
+    // Functions-only writes; clients only ever read their own.
+    match /orders/{orderId} {
+      allow read: if isSignedIn() && (
+        request.auth.uid == resource.data.customerId ||
+        request.auth.uid == resource.data.manufacturerId ||
+        request.auth.uid == resource.data.hubId
+      );
+      allow write: if false;
+    }
+  }
+}
